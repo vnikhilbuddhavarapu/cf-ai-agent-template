@@ -5,8 +5,15 @@ type ReadyMsg   = { type: "ready";   state: AgentState };
 type DeltaMsg   = { type: "delta";   text: string };
 type DoneMsg    = { type: "done" };
 type ClearedMsg = { type: "cleared" };
-type ServerMsg  = ReadyMsg | DeltaMsg | DoneMsg | ClearedMsg;
-type Msg = { role: "user" | "assistant"; content: string; ts: number };
+type Msg = { role: "user" | "assistant" | "tool"; content: string; ts: number };
+type ToolMsg = {
+  type: "tool";
+  tool: string;
+  status?: "started" | "step" | "done" | "error";
+  message?: string;
+  result?: unknown;
+};
+type ServerMsg  = ReadyMsg | DeltaMsg | DoneMsg | ClearedMsg | ToolMsg;
 
 function getSessionId(): string {
   const k = "sessionId";
@@ -24,7 +31,7 @@ export class AgentClient {
   onDelta?:   (t: string) => void;
   onDone?:    () => void;
   onCleared?: () => void;
-
+  onTool?: (evt: ToolMsg) => void;
   isOpen(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
   }
@@ -48,9 +55,10 @@ export class AgentClient {
         try {
           const msg = JSON.parse(String(ev.data)) as ServerMsg;
           if (msg.type === "ready")   this.onReady?.(msg.state);
-          if (msg.type === "delta")   this.onDelta?.(msg.text);
-          if (msg.type === "done")    this.onDone?.();
-          if (msg.type === "cleared") this.onCleared?.();
+          else if (msg.type === "delta")   this.onDelta?.(msg.text);
+          else if (msg.type === "done")    this.onDone?.();
+          else if (msg.type === "cleared") this.onCleared?.();
+          else if (msg.type === "tool")    this.onTool?.(msg as ToolMsg);
         } catch {
           console.log("[ws] non-JSON", ev.data);
         }

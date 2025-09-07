@@ -3,7 +3,9 @@
 	"name": "cf-ai-agent",
 	"main": "worker/index.ts",
 	"compatibility_date": "2025-09-03",
-	"compatibility_flags": ["nodejs_compat"],
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
 	"assets": {
 		"not_found_handling": "single-page-application",
 		"binding": "ASSETS"
@@ -38,5 +40,14 @@
 			"binding": "agent_sessions",
 			"id": "597d6922222d4be9959c7a98acbd85fa"
 		}
-	]
+	],
+	"r2_buckets": [
+		{
+			"bucket_name": "agent-browser-uploads",
+			"binding": "agent_browser_uploads"
+		}
+	],
+	"browser": {
+		"binding": "BROWSER"
+	}
 }

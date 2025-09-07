@@ -13,9 +13,28 @@ export type ChatMessage = {
 export interface AIBinding {
     run: (
       model: string,
-      input: { messages: ChatMessage[]; stream?: boolean }
+      input: {
+        messages: ChatMessage[];
+        stream?: boolean;
+        tools?: AIToolDef[];
+        temperature?: number;
+        max_tokens?: number;
+      }
     ) => Promise<ReadableStream<Uint8Array> | unknown>;
 }
+
+/** Tool Definition */
+
+export type AIToolDef = {
+    type: "function";
+    function: {
+      name: string;
+      description?: string;
+      parameters?: Record<string, unknown>;
+    };
+};
+
+
 
 /** KV namespace (minimal methods used) */
 export interface KVNamespace {
@@ -34,6 +53,8 @@ export interface Env {
   agent_sessions: KVNamespace;          // KV binding
   AI_AGENT: AgentNamespace<AIAgent>;  // Agents binding
   ASSETS: { fetch(request: globalThis.Request): Promise<globalThis.Response> };   // Assets binding
+  BROWSER: Fetcher;
+  agent_browser_uploads: R2Bucket;
 }
 
 // Begin runtime types

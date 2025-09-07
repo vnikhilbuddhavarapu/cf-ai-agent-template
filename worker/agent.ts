@@ -1,30 +1,63 @@
 /// <reference lib="webworker" />
 import { Agent, type Connection, type ConnectionContext } from "agents";
 import type { Env, ChatMessage } from "../worker-configuration";
+import {
+  getWeather,
+  getWeatherToolSchema,
+  type WeatherArgs,
+  type WeatherResult,
+} from "./tools/getWeather";
 
 /** One chat line stored in SQLite and mirrored in state */
-type Msg = { role: "user" | "assistant"; content: string; ts: number };
+type Msg = { role: "user" | "assistant" | "tool"; content: string; ts: number };
 
 /** Agent state mirrored to clients on connect */
 type State = {
   model: string;
-  messages: Msg[];          // chronological
+  messages: Msg[];
   createdAt: number;
-  expiresAt: number;        // not used for alarms; just a soft hint
+  expiresAt: number;
 };
 
-// 24h in ms (used only for soft expiry / pruning on write)
-const DAY = 86_400_000;
-// Default model
-const DEFAULT_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
+type WeatherToolEvent =
+  | { type: "tool"; tool: "getWeather"; status: "started"; message?: string }
+  | { type: "tool"; tool: "getWeather"; status: "step";    message?: string }
+  | { type: "tool"; tool: "getWeather"; status: "done";    message?: string; result: WeatherResult }
+  | { type: "tool"; tool: "getWeather"; status: "error";   message: string };
 
-function isReadableStream(x: unknown): x is ReadableStream<Uint8Array> {
-  return typeof x === "object" && x !== null &&
-         typeof (x as ReadableStream<Uint8Array>).getReader === "function";
+function emitWeatherTool(conn: Connection, evt: WeatherToolEvent): void {
+  conn.send(JSON.stringify(evt));
 }
 
+const DAY = 86_400_000;
+const DEFAULT_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
+
+/** Narrow helpers */
+function isReadableStream(x: unknown): x is ReadableStream<Uint8Array> {
+  return typeof x === "object" && x !== null &&
+    typeof (x as ReadableStream<Uint8Array>).getReader === "function";
+}
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+/** Type guard: keep only user/assistant rows for model history */
+type UA = { role: "user" | "assistant"; content: string; ts: number };
+function isUserOrAssistant(m: Msg): m is UA {
+  return m.role === "user" || m.role === "assistant";
+}
+
+/** Types for tool-calling response */
+type AiToolCall = {
+  id?: string;
+  type?: string; // "function"
+  function?: { name?: string; arguments?: unknown };
+};
+type AiPlanResponse = {
+  response?: string;
+  tool_calls?: AiToolCall[];
+};
+
 export default class AIAgent extends Agent<Env, State> {
-  // TS visibility only (runtime provided by Agents)
   declare env: Env;
 
   initialState: State = {
@@ -38,17 +71,14 @@ export default class AIAgent extends Agent<Env, State> {
     console.log("[agent] connect", { name: this.name, url: ctx.request.url });
     await this.#schema();
 
-    // Re-hydrate last N messages from SQL into state if state is empty
     if (!this.state.messages?.length) {
       const rows = await this.sql<Msg>`SELECT role, content, ts FROM messages ORDER BY ts ASC`;
       this.setState({
         ...this.state,
         messages: rows,
-        // refresh soft expiry, but DO NOT schedule anything
         expiresAt: Date.now() + DAY,
       });
     }
-
     conn.send(JSON.stringify({ type: "ready", state: this.state }));
   }
 
@@ -81,114 +111,287 @@ export default class AIAgent extends Agent<Env, State> {
       if (!userText) return;
 
       const now = Date.now();
-      // Persist user message
       await this.sql`INSERT INTO messages (role, content, ts) VALUES ('user', ${userText}, ${now})`;
       const userMsg: Msg = { role: "user", content: userText, ts: now };
 
-      // Update state with new user message
-      const nextUserState: State = {
+      this.setState({
         ...this.state,
         messages: [...this.state.messages, userMsg],
         expiresAt: Date.now() + DAY,
-      };
-      this.setState(nextUserState);
+      });
 
-      // Build chat history for the model as ChatMessage[]
-      // Keep only the last ~40 lines to avoid overly long prompts
-      const history: ChatMessage[] = nextUserState.messages
-        .slice(-40)
-        .map((m) => ({ role: m.role, content: m.content }));
+      // Build short history for planning + chat (filter out tool rows)
+      const recentUA = this.state.messages.slice(-40).filter(isUserOrAssistant);
+      const history: ChatMessage[] = recentUA.map(({ role, content }) => ({ role, content }));
 
-      // Stream completion
-      let full = "";
-      try {
-        const out = await this.env.AI.run(this.state.model || DEFAULT_MODEL, {
-          messages: history,
-          stream: true,
-          // add your temperature/top_p here if desired
-        });
+      // --- 1) PLANNER PASS (tool-calling) -----------------------------------
+      const planned = await this.#tryPlanTool(history, userText);
+      if (planned?.tool === "getWeather") {
+        const args = planned.args as Partial<WeatherArgs>;
 
-        const stream = this.#asReadableStream(out);
-        if (!stream) {
-          const fallbackText = typeof out === "string" ? out : "[no response]";
-          await this.#saveAssistant(conn, fallbackText);
+        // small “I’m on it” assistant message (streamed + persisted)
+        const pre = `Sure — I’ll check the forecast for ${args.location ?? "that location"} using getWeather…`;
+        conn.send(JSON.stringify({ type: "delta", text: pre }));
+        conn.send(JSON.stringify({ type: "done" }));
+        await this.#saveAssistant(conn, pre);
+
+        // progress events (ephemeral)
+        emitWeatherTool(conn, { type: "tool", tool: "getWeather", status: "started", message: "Planning weather lookup…" });
+        emitWeatherTool(conn, { type: "tool", tool: "getWeather", status: "step",    message: "Fetching forecast from Open-Meteo…" });
+
+        // actual call
+        const res = await getWeather(args);
+
+        if (!res.ok) {
+          emitWeatherTool(conn, { type: "tool", tool: "getWeather", status: "error", message: res.error });
+          await this.#saveAssistant(conn, `I couldn't fetch the weather: ${res.error}`);
           return;
         }
 
-        const reader = stream.getReader();
-        const decoder = new TextDecoder();
+        // progress done (ephemeral for immediate UI)
+        emitWeatherTool(conn, { type: "tool", tool: "getWeather", status: "done", message: "Forecast ready", result: res });
 
-        // Parse SSE frames of Workers AI (lines beginning with "data:")
-        let buffer = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+        // persist final tool result so it survives refresh
+        const toolRow: Msg = {
+          role: "tool",
+          content: JSON.stringify({ type: "tool_result", tool: "getWeather", result: res }),
+          ts: Date.now(),
+        };
+        await this.sql`INSERT INTO messages (role, content, ts) VALUES ('tool', ${toolRow.content}, ${toolRow.ts})`;
+        this.setState({ ...this.state, messages: [...this.state.messages, toolRow], expiresAt: Date.now() + DAY });
 
-          // process full frames separated by blank line
-          let idx: number;
-          while ((idx = buffer.indexOf("\n\n")) !== -1) {
-            const frame = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-
-            for (const line of frame.replace(/\r\n/g, "\n").split("\n")) {
-              if (!line.startsWith("data:")) continue;
-              const payload = line.slice(5).trimStart();
-              if (!payload || payload === "[DONE]") continue;
-
-              try {
-                const json = JSON.parse(payload);
-                const piece = typeof json?.response === "string" ? (json.response as string) : "";
-                if (piece) {
-                  full += piece;
-                  conn.send(JSON.stringify({ type: "delta", text: piece }));
-                }
-              } catch {
-                // sometimes the payload is a raw string
-                full += payload;
-                conn.send(JSON.stringify({ type: "delta", text: payload }));
-              }
-            }
-          }
-        }
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.log("[agent] stream error:", msg);
-        full = full || "_(stream error)_";
-      } finally {
-        conn.send(JSON.stringify({ type: "done" }));
+        // agentic summary (same model) — streamed + persisted
+        await this.#streamSummary(conn, userText, res);
+        return;
       }
 
-      // Save assistant reply and update state
-      await this.#saveAssistant(conn, full);
+      // --- 2) FALLBACK: plain streaming chat --------------------------------
+      await this.#streamAssistant(conn, history);
     }
   }
 
-  // ----- Helpers -----
+  // ---------------------- Streaming chat fallback ---------------------------
 
-  async #saveAssistant(conn: Connection, text: string) {
+  async #streamAssistant(conn: Connection, history: ChatMessage[]) {
+    let full = "";
+    try {
+      const out = await this.env.AI.run(this.state.model || DEFAULT_MODEL, {
+        messages: history,
+        stream: true,
+      });
+
+      const stream = isReadableStream(out) ? out : null;
+      if (!stream) {
+        const fallbackText = typeof out === "string" ? out : "[no response]";
+        await this.#saveAssistant(conn, fallbackText);
+        return;
+      }
+
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let idx: number;
+        while ((idx = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+
+          for (const line of frame.replace(/\r\n/g, "\n").split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const payload = line.slice(5).trimStart();
+            if (!payload || payload === "[DONE]") continue;
+
+            try {
+              const json = JSON.parse(payload) as { response?: string };
+              const piece = typeof json?.response === "string" ? json.response : "";
+              if (piece) {
+                full += piece;
+                conn.send(JSON.stringify({ type: "delta", text: piece }));
+              }
+            } catch {
+              full += payload;
+              conn.send(JSON.stringify({ type: "delta", text: payload }));
+            }
+          }
+        }
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.log("[agent] stream error:", msg);
+      full = full || "_(stream error)_";
+    } finally {
+      conn.send(JSON.stringify({ type: "done" }));
+    }
+
+    await this.#saveAssistant(conn, full);
+  }
+
+    // ---------------------- Post-tool agentic summary -------------------------
+    async #streamSummary(conn: Connection, userText: string, result: WeatherResult) {
+      if (!result.ok) {
+        await this.#saveAssistant(conn, `I couldn't summarize the weather: ${result.error}`);
+        return;
+      }
+  
+      const days = result.daily.slice(0, Math.min(7, result.daily.length));
+      if (!days.length) {
+        await this.#saveAssistant(conn, "I couldn't find a daily forecast for that range.");
+        return;
+      }
+  
+      // Compute weekly high/low + wettest day by precip probability
+      let weeklyHigh = Number.NEGATIVE_INFINITY;
+      let weeklyLow  = Number.POSITIVE_INFINITY;
+      let maxPop = -1;
+      let wetIdx = -1;
+  
+      for (let i = 0; i < days.length; i++) {
+        const d = days[i];
+        if (Number.isFinite(d.tMax) && d.tMax > weeklyHigh) weeklyHigh = d.tMax;
+        if (Number.isFinite(d.tMin) && d.tMin < weeklyLow)  weeklyLow  = d.tMin;
+        if (Number.isFinite(d.pop)  && d.pop  > maxPop) { maxPop = d.pop; wetIdx = i; }
+      }
+  
+      const hi = Number.isFinite(weeklyHigh) ? Math.round(weeklyHigh) : null;
+      const lo = Number.isFinite(weeklyLow)  ? Math.round(weeklyLow)  : null;
+      const pop = maxPop >= 0 ? Math.round(maxPop) : null;
+  
+      const unitT = result.units.temp; // "°C" | "°F"
+      const placeName = [result.place.name, result.place.region, result.place.country].filter(Boolean).join(", ");
+  
+      const wetISO = wetIdx >= 0 ? days[wetIdx].date : "";
+      const wetPretty =
+        wetISO
+          ? new Date(wetISO + "T00:00:00").toLocaleDateString("en-US", {
+              weekday: "long",
+              month: "long",
+              day: "numeric",
+            })
+          : null;
+  
+      // Build a short, actionable summary with guaranteed numbers
+      const parts: string[] = [];
+  
+      // Line 1: Overall temps
+      if (hi !== null && lo !== null) {
+        parts.push(`Next week in ${placeName}, expect highs around ${hi}${unitT} and lows near ${lo}${unitT}.`);
+      } else if (hi !== null) {
+        parts.push(`Next week in ${placeName}, expect highs around ${hi}${unitT}.`);
+      } else if (lo !== null) {
+        parts.push(`Next week in ${placeName}, expect lows near ${lo}${unitT}.`);
+      } else {
+        parts.push(`Next week in ${placeName}, temperatures vary through the week.`);
+      }
+  
+      // Line 2: Precipitation / wettest day
+      if (pop !== null && pop > 0) {
+        parts.push(
+          wetPretty
+            ? `Peak chance of precipitation is about ${pop}% on ${wetPretty}.`
+            : `Peak chance of precipitation is about ${pop}%.`
+        );
+      } else {
+        parts.push(`Rain risk looks low overall.`);
+      }
+  
+      // Line 3: Packing note
+      if (hi !== null && lo !== null) {
+        const range = hi - lo;
+        if (pop !== null && pop >= 40) {
+          parts.push(`Pack layers and bring a small umbrella or rain jacket just in case.`);
+        } else if (range >= 10) {
+          parts.push(`Pack layers (mornings/evenings cooler than afternoons).`);
+        } else {
+          parts.push(`Light layers should be fine for most of the week.`);
+        }
+      } else {
+        parts.push(`Pack flexible layers to handle changes through the week.`);
+      }
+  
+      const summary = parts.join(" ");
+  
+      // Stream as one message for simplicity
+      conn.send(JSON.stringify({ type: "delta", text: summary }));
+      conn.send(JSON.stringify({ type: "done" }));
+      await this.#saveAssistant(conn, summary);
+    }
+  
+
+  
+
+  // ---------------------- Planning / Tool selection -------------------------
+
+  async #tryPlanTool(history: ChatMessage[], userText: string): Promise<{ tool: "getWeather"; args: WeatherArgs } | null> {
+    const system =
+      "You can call tools. If the user asks about weather/forecast/temperature/precipitation " +
+      "for a place or coordinates, call the getWeather tool with the right arguments. " +
+      "If a tool is not appropriate, do not call any tool.";
+
+    const messages: ChatMessage[] = [
+      { role: "system", content: system },
+      ...history,
+      { role: "user", content: userText },
+    ];
+
+    // Build the planning payload as a *variable* (not an object literal) so
+    // we can carry extra fields without triggering excess-property checks.
+    const plannerInput: { messages: ChatMessage[] } & Record<string, unknown> = { messages };
+    plannerInput.tools = [getWeatherToolSchema];
+    plannerInput.temperature = 0.2;
+    plannerInput.max_tokens = 200;
+
+    try {
+      const out = await this.env.AI.run(this.state.model || DEFAULT_MODEL, plannerInput);
+      const obj = isRecord(out) ? (out as unknown as AiPlanResponse) : undefined;
+      const calls = obj?.tool_calls;
+      if (!Array.isArray(calls) || !calls.length) return null;
+
+      const call = calls[0];
+      const fn = call?.function?.name;
+      if (fn !== "getWeather") return null;
+
+      const parsedArgs = this.#parseToolArgs(call?.function?.arguments);
+      return { tool: "getWeather", args: parsedArgs };
+    } catch (e) {
+      console.log("[agent] planner error:", e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  #parseToolArgs(raw: unknown): WeatherArgs {
+    if (isRecord(raw)) return raw as WeatherArgs;
+    if (typeof raw === "string") {
+      try {
+        const j = JSON.parse(raw);
+        if (isRecord(j)) return j as WeatherArgs;
+      } catch { /* ignore */ }
+    }
+    return {};
+  }
+
+  // ---------------------- Persistence helpers -------------------------------
+
+  async #saveAssistant(_conn: Connection, text: string) {
     const ts = Date.now();
     await this.sql`INSERT INTO messages (role, content, ts) VALUES ('assistant', ${text}, ${ts})`;
-
-    const next: State = {
+    this.setState({
       ...this.state,
       messages: [...this.state.messages, { role: "assistant", content: text, ts }],
       expiresAt: Date.now() + DAY,
-    };
-    this.setState(next);
-    // (We don't need to send anything here; UI already got stream + "done")
-  }
-
-  #asReadableStream(v: unknown): ReadableStream<Uint8Array> | null {
-    return isReadableStream(v) ? v : null;
+    });
   }
 
   async #schema() {
     await this.sql`
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY,
-        role   TEXT    NOT NULL,  -- 'user' | 'assistant'
-        content TEXT   NOT NULL,
+        role    TEXT    NOT NULL,
+        content TEXT    NOT NULL,
         ts      INTEGER NOT NULL
       )`;
   }
