@@ -53,7 +53,7 @@ export interface Env {
   agent_sessions: KVNamespace;          // KV binding
   AI_AGENT: AgentNamespace<AIAgent>;  // Agents binding
   ASSETS: { fetch(request: globalThis.Request): Promise<globalThis.Response> };   // Assets binding
-  BROWSER: Fetcher;
+  BROWSER: import("@cloudflare/puppeteer").BrowserWorker;
   agent_browser_uploads: R2Bucket;
 }
 

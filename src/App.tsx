@@ -110,6 +110,152 @@ export default function App() {
     setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "tool", toolUI: ui }]);
   }
 
+  // -------- Screenshot progress helpers --------------------------------------
+function initialScreenshotProgress(target: string): ToolUI {
+  return {
+    kind: "progress",
+    title: "Screenshot",
+    subtitle: target,
+    progress: {
+      tool: "screenshot",
+      phase: "running",
+      steps: [
+        { key: "normalize", label: "Normalize URL", state: "active" },
+        { key: "navigate",  label: "Open page",     state: "idle" },
+        { key: "settle",    label: "Settle",        state: "idle" },
+        { key: "capture",   label: "Capture",       state: "idle" },
+        { key: "upload",    label: "Upload",        state: "idle" },
+      ],
+    },
+  };
+}
+
+function tickScreenshotProgress(prev?: ToolUI, msg?: string): ToolUI {
+  if (!prev || prev.kind !== "progress" || prev.progress?.tool !== "screenshot") return prev ?? initialScreenshotProgress("page");
+  const p = prev.progress!;
+  const steps = [...p.steps];
+
+  const advance = (keyFrom: string, keyTo: string) => {
+    const iFrom = steps.findIndex(s => s.key === keyFrom);
+    const iTo   = steps.findIndex(s => s.key === keyTo);
+    if (iFrom >= 0) steps[iFrom] = { ...steps[iFrom], state: "done" };
+    if (iTo >= 0 && steps[iTo].state !== "done") steps[iTo] = { ...steps[iTo], state: "active" };
+  };
+
+  // Heuristic mapping from tool step messages to step transitions
+  const text = (msg ?? "").toLowerCase();
+  if (text.includes("launching browser")) advance("normalize", "navigate");
+  else if (text.startsWith("navigating") || text.includes("retrying with www")) advance("normalize", "navigate");
+  else if (text.includes("settling")) advance("navigate", "settle");
+  else if (text.includes("capturing")) advance("settle", "capture");
+  else if (text.includes("uploading")) advance("capture", "upload");
+
+  return { ...prev, progress: { ...p, steps } };
+}
+
+function finalizeScreenshotProgress(prev?: ToolUI, url?: string, dims?: { w?: number; h?: number }): ToolUI {
+  if (!prev || prev.kind !== "progress" || prev.progress?.tool !== "screenshot") return prev!;
+  const doneSteps = prev.progress!.steps.map(s => ({ ...s, state: "done" as const }));
+  return {
+    ...prev,
+    subtitle: dims?.w && dims?.h ? `${dims.w}×${dims.h}` : prev.subtitle,
+    progress: { ...prev.progress!, phase: "done", steps: doneSteps },
+    media: url ? { type: "image", url } : prev.media,
+    downloadUrl: url ?? prev.downloadUrl,
+  };
+}
+
+function errorScreenshotProgress(prev?: ToolUI, err?: string): ToolUI {
+  if (!prev || prev.kind !== "progress" || prev.progress?.tool !== "screenshot") return prev!;
+  return {
+    ...prev,
+    progress: { ...prev.progress!, phase: "error", error: err ?? "Screenshot failed." },
+  };
+}
+
+// -------- PDF progress helpers ---------------------------------------------
+function initialPdfProgress(target: string): ToolUI {
+  return {
+    kind: "progress",
+    title: "PDF",
+    subtitle: target,
+    progress: {
+      tool: "convertToPdf",
+      phase: "running",
+      steps: [
+        { key: "normalize", label: "Normalize URL", state: "active" },
+        { key: "navigate",  label: "Open page",     state: "idle" },
+        { key: "settle",    label: "Settle",        state: "idle" },
+        { key: "render",    label: "Render PDF",    state: "idle" },
+        { key: "upload",    label: "Upload",        state: "idle" },
+      ],
+    },
+  };
+}
+
+function tickPdfProgress(prev?: ToolUI, msg?: string): ToolUI {
+  if (!prev || prev.kind !== "progress" || prev.progress?.tool !== "convertToPdf") return prev ?? initialPdfProgress("page");
+  const p = prev.progress!;
+  const steps = [...p.steps];
+
+  const advance = (keyFrom: string, keyTo: string) => {
+    const iFrom = steps.findIndex(s => s.key === keyFrom);
+    const iTo   = steps.findIndex(s => s.key === keyTo);
+    if (iFrom >= 0) steps[iFrom] = { ...steps[iFrom], state: "done" };
+    if (iTo >= 0 && steps[iTo].state !== "done") steps[iTo] = { ...steps[iTo], state: "active" };
+  };
+
+  const text = (msg ?? "").toLowerCase();
+  if (text.includes("launching browser")) advance("normalize", "navigate");
+  else if (text.startsWith("navigating") || text.includes("retrying with www")) advance("normalize", "navigate");
+  else if (text.includes("settling")) advance("navigate", "settle");
+  else if (text.includes("rendering pdf")) advance("settle", "render");
+  else if (text.includes("uploading")) advance("render", "upload");
+
+  return { ...prev, progress: { ...p, steps } };
+}
+
+function finalizePdfProgress(prev?: ToolUI, url?: string): ToolUI {
+  if (!prev || prev.kind !== "progress" || prev.progress?.tool !== "convertToPdf") return prev!;
+  const doneSteps = prev.progress!.steps.map(s => ({ ...s, state: "done" as const }));
+  return {
+    ...prev,
+    progress: { ...prev.progress!, phase: "done", steps: doneSteps },
+    media: url ? { type: "pdf", url } : prev.media,
+    downloadUrl: url ?? prev.downloadUrl,
+  };
+}
+
+function errorPdfProgress(prev?: ToolUI, err?: string): ToolUI {
+  if (!prev || prev.kind !== "progress" || prev.progress?.tool !== "convertToPdf") return prev!;
+  return { ...prev, progress: { ...prev.progress!, phase: "error", error: err ?? "PDF failed." } };
+}
+
+// -------- Upsert helpers for screenshot/pdf ---------------------------------
+function upsertProgress(tool: "screenshot" | "convertToPdf", mutator: (prev?: ToolUI) => ToolUI) {
+  setMessages((prev) => {
+    const next = [...prev];
+    const revIdx = [...next].reverse().findIndex((m) => m.role === "tool" && m.toolUI.kind === "progress" && m.toolUI.progress?.tool === tool);
+    if (revIdx === -1) {
+      // nothing to update
+      next.push({ id: crypto.randomUUID(), role: "tool", toolUI: mutator(undefined) });
+      return next;
+    }
+    const idx = next.length - 1 - revIdx;
+    const cur = next[idx]!.toolUI;
+    next[idx] = { ...next[idx]!, toolUI: mutator(cur) };
+    return next;
+  });
+}
+
+
+  useEffect(() => {
+    // Align cookie with the WS/session sid from localStorage
+    const sid = localStorage.getItem("sessionId");
+    const url = sid ? `/api/session?sid=${encodeURIComponent(sid)}` : `/api/session`;
+    fetch(url, { method: "GET", credentials: "include" }).catch(() => {});
+  }, []);
+
   // --- Autoscroll -----------------------------------------------------------
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
@@ -131,26 +277,59 @@ export default function App() {
           const restored: ChatMessage[] = [];
           for (const m of msgs) {
             if (m.role === "tool") {
-              // Persisted tool rows contain JSON. For getWeather, push a finished progress + widget.
               try {
                 const parsed = JSON.parse(m.content) as {
+                  type?: string;
                   tool?: string;
-                  result?: import("../worker/tools/getWeather").WeatherResult;
+                  result?: unknown;
                 };
-                if (parsed.tool === "getWeather" && parsed.result) {
-                  restored.push({
-                    id: crypto.randomUUID(),
-                    role: "tool",
-                    toolUI: finalizeProgress(initialWeatherProgress()),
-                  });
-                  restored.push({
-                    id: crypto.randomUUID(),
-                    role: "tool",
-                    toolUI: uiFromWeather(parsed.result),
-                  });
-                  continue;
+            
+                // All persisted tool rows have shape: { type: "tool_result", tool, result }
+                if (parsed?.type === "tool_result") {
+                  if (parsed.tool === "getWeather" && parsed.result) {
+                    const wx = parsed.result as import("../worker/tools/getWeather").WeatherResult;
+                    restored.push({
+                      id: crypto.randomUUID(),
+                      role: "tool",
+                      toolUI: finalizeProgress(initialWeatherProgress()),
+                    });
+                    restored.push({
+                      id: crypto.randomUUID(),
+                      role: "tool",
+                      toolUI: uiFromWeather(wx),
+                    });
+                    continue;
+                  }
+            
+                  if (parsed.tool === "screenshot" && (parsed.result as any)?.ok) {
+                    const r = parsed.result as { url: string; width?: number; height?: number; sourceUrl?: string };
+                    restored.push({
+                      id: crypto.randomUUID(),
+                      role: "tool",
+                      toolUI: finalizeScreenshotProgress(
+                        initialScreenshotProgress(r.sourceUrl ?? "Screenshot"),
+                        r.url,
+                        { w: r.width, h: r.height }
+                      ),
+                    });
+                    continue;
+                  }
+            
+                  if (parsed.tool === "convertToPdf" && (parsed.result as any)?.ok) {
+                    const r = parsed.result as { url: string; sourceUrl?: string };
+                    restored.push({
+                      id: crypto.randomUUID(),
+                      role: "tool",
+                      toolUI: finalizePdfProgress(
+                        initialPdfProgress(r.sourceUrl ?? "PDF"),
+                        r.url
+                      ),
+                    });
+                    continue;
+                  }
                 }
               } catch { /* ignore */ }
+            
               // Unknown tool → neutral card so users still see "a tool ran"
               restored.push({
                 id: crypto.randomUUID(),
@@ -185,36 +364,94 @@ export default function App() {
     };
 
     client.onTool = (evt) => {
-      if (evt.tool !== "getWeather") return;
-    
-      if (evt.status === "started") {
-        // ALWAYS push a new progress card for each tool call
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: "tool",
-            toolUI: initialWeatherProgress(), // <- your compact progress UI
-          },
-        ]);
-      } else if (evt.status === "step") {
-        const msg = (evt.message ?? "").toLowerCase();
-        upsertWeatherProgress((prev) => {
-          const base = prev && prev.kind === "progress" ? prev : initialWeatherProgress();
-          if (msg.includes("fetch")) return markSequence(base, "fetch", ["plan"]);
-          if (msg.includes("pars"))  return markSequence(base, "parse", ["plan", "fetch"]);
-          if (msg.includes("final")) return markSequence(base, "final", ["plan", "fetch", "parse"]);
-          return base;
-        });
-      } else if (evt.status === "done") {
-        upsertWeatherProgress((prev) => finalizeProgress(prev ?? initialWeatherProgress()));
-        appendWeatherWidget(evt.result as import("../worker/tools/getWeather").WeatherResult);
-      } else if (evt.status === "error") {
-        upsertWeatherProgress((prev) =>
-          errorProgress(prev ?? initialWeatherProgress(), evt.message ?? "Something went wrong")
-        );
+      // ---- getWeather (unchanged) ---------------------------------------------
+      if (evt.tool === "getWeather") {
+        if (evt.status === "started") {
+          setMessages((prev) => [
+            ...prev,
+            { id: crypto.randomUUID(), role: "tool", toolUI: initialWeatherProgress() },
+          ]);
+        } else if (evt.status === "step") {
+          const msg = (evt.message ?? "").toLowerCase();
+          upsertWeatherProgress((prev) => {
+            const base = prev && prev.kind === "progress" ? prev : initialWeatherProgress();
+            if (msg.includes("fetch")) return markSequence(base, "fetch", ["plan"]);
+            if (msg.includes("pars"))  return markSequence(base, "parse", ["plan", "fetch"]);
+            if (msg.includes("final")) return markSequence(base, "final", ["plan", "fetch", "parse"]);
+            return base;
+          });
+        } else if (evt.status === "done") {
+          upsertWeatherProgress((prev) => finalizeProgress(prev ?? initialWeatherProgress()));
+          appendWeatherWidget(evt.result as import("../worker/tools/getWeather").WeatherResult);
+        } else if (evt.status === "error") {
+          upsertWeatherProgress((prev) =>
+            errorProgress(prev ?? initialWeatherProgress(), evt.message ?? "Something went wrong")
+          );
+        }
+        return;
       }
+    
+      // ---- screenshot ----------------------------------------------------------
+      if (evt.tool === "screenshot") {
+        if (evt.status === "started") {
+          setMessages((prev) => [
+            ...prev,
+            { id: crypto.randomUUID(), role: "tool", toolUI: initialScreenshotProgress("page") },
+          ]);
+          return;
+        }
+        if (evt.status === "step") {
+          upsertProgress("screenshot", (prev) => tickScreenshotProgress(prev, evt.message));
+          return;
+        }
+        if (evt.status === "error") {
+          upsertProgress("screenshot", (prev) => errorScreenshotProgress(prev, evt.message));
+          return;
+        }
+        if (evt.status === "done") {
+          const r = evt.result as { ok?: boolean; url?: string; width?: number; height?: number } | undefined;
+          if (r && (r as any).ok) {
+            upsertProgress("screenshot", (prev) =>
+              finalizeScreenshotProgress(prev, r!.url, { w: r!.width, h: r!.height })
+            );
+          } else {
+            upsertProgress("screenshot", (prev) => errorScreenshotProgress(prev, "Failed to capture."));
+          }
+          return;
+        }
+      }
+    
+      // ---- convertToPdf --------------------------------------------------------
+      if (evt.tool === "convertToPdf") {
+        if (evt.status === "started") {
+          setMessages((prev) => [
+            ...prev,
+            { id: crypto.randomUUID(), role: "tool", toolUI: initialPdfProgress("page") },
+          ]);
+          return;
+        }
+        if (evt.status === "step") {
+          upsertProgress("convertToPdf", (prev) => tickPdfProgress(prev, evt.message));
+          return;
+        }
+        if (evt.status === "error") {
+          upsertProgress("convertToPdf", (prev) => errorPdfProgress(prev, evt.message));
+          return;
+        }
+        if (evt.status === "done") {
+          const r = evt.result as { ok?: boolean; url?: string } | undefined;
+          if (r && (r as any).ok) {
+            upsertProgress("convertToPdf", (prev) => finalizePdfProgress(prev, r!.url));
+          } else {
+            upsertProgress("convertToPdf", (prev) => errorPdfProgress(prev, "Failed to render PDF."));
+          }
+          return;
+        }
+      }
+    
+      // other tools → ignore for now
     };
+    
 
     client.onDone = () => setPending(false);
     client.onCleared = () => {
@@ -287,16 +524,16 @@ export default function App() {
                 {messages.length === 0 ? (
                   <div className="grid h-full place-items-center">
                     <div className="max-w-md text-center">
-                      <h2 className="mb-2 text-2xl font-medium">Hello there! 👋</h2>
+                      <h2 className="mb-2 text-2xl font-medium">Agent Starter Template</h2>
                       <p className="mb-4 text-neutral-600 dark:text-neutral-300">
-                        This AI Agent template is fully hackable. Swap models, add tools, and theme the UI.
+                        This AI Agent template is fully customizable. Swap models, add tools, and theme the UI.
                       </p>
                       <div className="mb-6 text-sm text-neutral-600 dark:text-neutral-300">
-                        <div className="mb-1 font-semibold text-neutral-800 dark:text-neutral-200">Available tools (v1):</div>
+                        <div className="mb-1 font-semibold text-neutral-800 dark:text-neutral-200">Available tools:</div>
                         <ul className="list-disc pl-5 text-left">
-                          <li>Weather (widget + progress)</li>
-                          <li>Browse/Screenshot (preview + download)</li>
-                          <li>Schedule reminders</li>
+                          <li>Get Weather Forecast</li>
+                          <li>Browse/Screenshot</li>
+                          <li>Convert to PDF</li>
                         </ul>
                       </div>
                       <SuggestionChips onPick={send} />

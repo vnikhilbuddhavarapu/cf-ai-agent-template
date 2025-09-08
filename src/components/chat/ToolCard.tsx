@@ -1,8 +1,6 @@
-// src/components/chat/ToolCard.tsx
 import { Card, CardDescription, CardTitle } from "../ui/card";
 import { Check, Loader2, X } from "lucide-react";
 
-// Progress types (exported so App can import)
 export type StepState = "idle" | "active" | "done" | "error";
 export type ToolProgress = {
   tool: "getWeather" | "screenshot" | "convertToPdf" | string;
@@ -11,20 +9,17 @@ export type ToolProgress = {
   error?: string;
 };
 
-// Agnostic card UI. We keep other fields for screenshots/pdf/etc.
 export type ToolUI = {
-  kind: "progress" | "screenshot" | "generic" | "weather"; // "weather" is for WeatherWidget (rendered OUTSIDE ToolCard)
+  // add "pdf"
+  kind: "progress" | "screenshot" | "pdf" | "generic" | "weather";
   title?: string;
   subtitle?: string;
-  media?: { type: "image" | "json" | "text"; url?: string; bytesBase64?: string };
+  // allow "pdf" preview
+  media?: { type: "image" | "pdf" | "json" | "text"; url?: string; bytesBase64?: string };
   metrics?: Array<{ label: string; value: string }>;
   sourceUrl?: string;
   downloadUrl?: string;
-
-  // NEW: progress block (ToolCard only renders when kind === "progress" OR "screenshot" OR "generic")
   progress?: ToolProgress;
-
-  // Optional payload (ignored by ToolCard). WeatherWidget reads this when kind === "weather".
   data?: unknown;
 };
 
@@ -36,11 +31,12 @@ function StepDot({ state }: { state: StepState }) {
 }
 
 export function ToolCard({ ui }: { ui: ToolUI }) {
-  // 1) PROGRESS (agnostic, compact)
+  // 1) PROGRESS (agnostic, compact) + tiny preview when done
   if (ui.kind === "progress") {
     const steps = ui.progress?.steps ?? [];
     const phase = ui.progress?.phase ?? "running";
     const isError = phase === "error";
+    const isDone = phase === "done";
 
     return (
       <Card className="max-w-md border-neutral-200 bg-white/80 p-4 dark:border-neutral-800 dark:bg-neutral-900/60">
@@ -62,22 +58,64 @@ export function ToolCard({ ui }: { ui: ToolUI }) {
             {ui.progress.error}
           </div>
         )}
+
+        {/* Compact preview under the steps when finished */}
+        {isDone && ui.media?.url && (
+          <div className="mt-3">
+            {ui.media.type === "image" ? (
+              <a
+                href={ui.downloadUrl ?? ui.media.url}
+                target="_blank"
+                rel="noreferrer"
+                download
+                className="block overflow-hidden rounded-xl border border-neutral-300 dark:border-neutral-700"
+              >
+                <img
+                  src={ui.media.url}
+                  alt={ui.title ?? "Screenshot"}
+                  className="block h-40 w-full object-cover"
+                  loading="lazy"
+                />
+              </a>
+            ) : ui.media.type === "pdf" ? (
+              <a
+                href={ui.downloadUrl ?? ui.media.url}
+                target="_blank"
+                rel="noreferrer"
+                download
+                className="block overflow-hidden rounded-xl border border-neutral-300 dark:border-neutral-700"
+                title="Open PDF"
+              >
+                <object
+                  data={ui.media.url}
+                  type="application/pdf"
+                  width="100%"
+                  height="180"
+                >
+                  <span className="block p-2 text-xs text-neutral-600 dark:text-neutral-300">
+                    Preview unavailable — click to download
+                  </span>
+                </object>
+              </a>
+            ) : null}
+          </div>
+        )}
       </Card>
     );
   }
 
-  // 2) SCREENSHOT (kept as-is)
+  // 2) SCREENSHOT (optional standalone card; kept as-is)
   if (ui.kind === "screenshot") {
     return (
-      <Card>
-        {ui.title && <CardTitle className="mb-1">{ui.title}</CardTitle>}
+      <Card className="max-w-md border-neutral-200 bg-white/80 p-4 dark:border-neutral-800 dark:bg-neutral-900/60">
+        {ui.title && <CardTitle className="mb-1 text-base">{ui.title}</CardTitle>}
         {ui.media?.url && (
           <a
             href={ui.downloadUrl ?? ui.media.url}
             target="_blank"
             rel="noreferrer"
             download
-            className="block overflow-hidden rounded-2xl border border-neutral-800"
+            className="block overflow-hidden rounded-2xl border border-neutral-300 dark:border-neutral-700"
           >
             <img src={ui.media.url} alt={ui.title ?? "Screenshot"} className="w-full object-cover" />
           </a>
@@ -87,10 +125,31 @@ export function ToolCard({ ui }: { ui: ToolUI }) {
     );
   }
 
-  // 3) GENERIC
+  // 3) PDF (optional standalone card)
+  if (ui.kind === "pdf") {
+    return (
+      <Card className="max-w-md border-neutral-200 bg-white/80 p-4 dark:border-neutral-800 dark:bg-neutral-900/60">
+        {ui.title && <CardTitle className="mb-1 text-base">{ui.title}</CardTitle>}
+        {ui.media?.url && (
+          <a
+            href={ui.downloadUrl ?? ui.media.url}
+            target="_blank"
+            rel="noreferrer"
+            download
+            className="block overflow-hidden rounded-2xl border border-neutral-300 dark:border-neutral-700"
+          >
+            <object data={ui.media.url} type="application/pdf" width="100%" height="200" />
+          </a>
+        )}
+        {ui.subtitle && <CardDescription className="mt-2">{ui.subtitle}</CardDescription>}
+      </Card>
+    );
+  }
+
+  // 4) GENERIC
   return (
-    <Card className="max-w-md">
-      {ui.title && <CardTitle>{ui.title}</CardTitle>}
+    <Card className="max-w-md border-neutral-200 bg-white/80 p-4 dark:border-neutral-800 dark:bg-neutral-900/60">
+      {ui.title && <CardTitle className="text-base">{ui.title}</CardTitle>}
       {ui.subtitle && <CardDescription>{ui.subtitle}</CardDescription>}
     </Card>
   );

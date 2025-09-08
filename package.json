@@ -13,6 +13,7 @@
 	},
 	"dependencies": {
 		"@cloudflare/ai-utils": "^1.0.1",
+		"@cloudflare/puppeteer": "^1.0.4",
 		"@tailwindcss/vite": "^4.1.12",
 		"agents": "^0.0.113",
 		"clsx": "^2.1.1",

@@ -7,6 +7,42 @@ import {
   type WeatherArgs,
   type WeatherResult,
 } from "./tools/getWeather";
+import {
+  captureScreenshot,
+  type ScreenshotArgs,
+  type ScreenshotResult,
+} from "./tools/captureScreenshot";
+import {
+  convertToPdf,
+  type PdfArgs,
+  type PdfResult,
+} from "./tools/convertToPdf";
+
+// ---------------- System behavior (one source of truth) ---------------------
+const SYSTEM_BEHAVIOR = `
+You are an AI agent that can optionally call tools. Your available tools are:
+
+1) getWeather(location, days?)
+   - Fetches forecast via Open-Meteo for a specific city/region/coords (and optional number of days).
+   - Use ONLY when the user explicitly asks about weather/forecast/temperature/precipitation for a concrete place and timeframe.
+   - If the request lacks a clear location, ask one brief clarifying question rather than guessing.
+
+2) captureScreenshot(url, fullPage?, viewport?, waitUntil?, timeoutMs?)
+   - Takes a page screenshot using Cloudflare Browser Rendering.
+   - Use ONLY when the user explicitly asks for a screenshot (or an image of a page) and provides a concrete URL or domain.
+   - Do not invent URLs or parameters. If URL is missing, ask once for it. Do not promise a capture without running the tool.
+
+3) convertToPdf(url, pdf?, waitUntil?, timeoutMs?, viewport?)
+   - Renders a page to PDF using Cloudflare Browser Rendering.
+   - Use ONLY when the user explicitly asks to export/convert a page to PDF and provides a concrete URL or domain.
+   - Do not invent URLs or parameters. If URL is missing, ask once for it.
+
+General rules:
+- NEVER call tools when the user is asking ABOUT your capabilities (e.g., "What tools can you use?"). In that case, answer with a concise list/descriptions of the tools above and DO NOT call any tool.
+- Do not fabricate tools, APIs, parameters, locations, or URLs. If required inputs are missing, ask one concise follow-up.
+- When a tool was run, the UI already displays links/previews. In summaries, do NOT repeat links; briefly note the outcome in 1–3 sentences.
+- Keep answers factual and concise. If a tool was not run, do not imply you ran it.
+`.trim();
 
 /** One chat line stored in SQLite and mirrored in state */
 type Msg = { role: "user" | "assistant" | "tool"; content: string; ts: number };
@@ -28,6 +64,18 @@ type WeatherToolEvent =
 function emitWeatherTool(conn: Connection, evt: WeatherToolEvent): void {
   conn.send(JSON.stringify(evt));
 }
+
+type ToolEvent = {
+  type: "tool";
+  tool: "getWeather" | "screenshot" | "convertToPdf" | string;
+  status?: "started" | "step" | "done" | "error";
+  message?: string;
+  result?: unknown;
+};
+function emitTool(conn: Connection, evt: ToolEvent): void {
+  conn.send(JSON.stringify(evt));
+}
+
 
 const DAY = 86_400_000;
 const DEFAULT_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
@@ -56,6 +104,70 @@ type AiPlanResponse = {
   response?: string;
   tool_calls?: AiToolCall[];
 };
+
+// --- Agentic summary helper (safe, non-streaming) --------------------------
+async function summarizeToolOutcome(
+  env: Env,
+  modelId: string | undefined,
+  userQuery: string,
+  tool: "screenshot" | "convertToPdf",
+  result: unknown
+): Promise<string> {
+  // Deterministic fallback if AI isn't available or call fails
+  const fallback = () => {
+    try {
+      const r: any = result;
+      if (r?.ok) {
+        if (tool === "screenshot") {
+          const dims = r.width && r.height ? ` (${r.width}×${r.height})` : "";
+          const title = r.title || (r.sourceUrl ? new URL(r.sourceUrl).hostname : "page");
+          return `Captured “${title}”${dims}. Use the link above to open or download.`;
+        } else {
+          const title = r.title || (r.sourceUrl ? new URL(r.sourceUrl).hostname : "page");
+          return `Rendered “${title}” to PDF. Use the link above to open or download.`;
+        }
+      } else {
+        const code = r?.code ? ` (${r.code})` : "";
+        return `The ${tool === "screenshot" ? "screenshot" : "PDF"} step failed${code}. You can retry with a longer timeout or a different URL.`;
+      }
+    } catch {}
+    return "Done.";
+  };
+
+  const mid = (typeof modelId === "string" && modelId) || "";
+  if (!mid) return fallback();
+
+  try {
+    const messages = [
+      {
+        role: "system",
+        content:
+          "Explain the outcome of a web capture tool (screenshot or PDF) in 1–3 sentences. " +
+          "Be factual and concise. If navigation timed out or required a fallback (e.g., used 'load' instead of 'networkidle0'), or redirected, mention it briefly. " +
+          "Offer one concrete suggestion if helpful (e.g., adjust viewport, increase timeout). The link is already shown; don't repeat it.",
+      },
+      {
+        role: "user",
+        content:
+          `User request:\n${userQuery}\n\n` +
+          `Tool: ${tool}\n\n` +
+          `Result JSON (truncated):\n${JSON.stringify(result).slice(0, 1800)}`
+      }
+    ];
+
+    const out: any = await env.AI.run(mid, { messages, temperature: 0.2, max_tokens: 150 });
+    if (typeof out === "string") return out;
+    if (out && typeof out === "object") {
+      const txt = out.response || out.output || out.text || "";
+      if (typeof txt === "string" && txt.trim()) return txt.trim();
+    }
+    return fallback();
+  } catch {
+    return fallback();
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 export default class AIAgent extends Agent<Env, State> {
   declare env: Env;
@@ -165,6 +277,125 @@ export default class AIAgent extends Agent<Env, State> {
         return;
       }
 
+      // ---- SCREENSHOT (rule-of-thumb trigger) --------------------------------
+      const ssMatch = /\b(screenshot|capture\b.*(page|site|screen)|image of)\b/i.test(userText);
+      if (ssMatch) {
+        // Extract a URL-ish token (very simple heuristic)
+        const m = userText.match(/\bhttps?:\/\/\S+|(?:\b[\w-]+\.)+\w{2,}(?:\/\S*)?/i);
+        const target = m?.[0] ?? "";
+        const args: ScreenshotArgs = { url: target || "https://example.com", fullPage: true };
+
+  const pre = `Okay — I’ll capture a full-page screenshot of ${target || "that page"}…`;
+  conn.send(JSON.stringify({ type: "delta", text: pre }));
+  conn.send(JSON.stringify({ type: "done" }));
+  await this.#saveAssistant(conn, pre);
+
+  emitTool(conn, { type: "tool", tool: "screenshot", status: "started", message: "Planning capture…" });
+  const sid = this.name; // your Agent name is the session id
+  const res: import("./tools/captureScreenshot").ScreenshotResult = await captureScreenshot(this.env, sid, args, (msg) =>
+    emitTool(conn, { type: "tool", tool: "screenshot", status: "step", message: msg })
+  );
+
+  if (!res.ok) {
+    emitTool(conn, { type: "tool", tool: "screenshot", status: "error", message: res.error, result: res });
+  
+    // Agentic summary (safe; falls back deterministically if AI fails)
+    const summary = await summarizeToolOutcome(
+      this.env,
+      (this.state?.model as string | undefined),
+      userText,
+      "screenshot",
+      res
+    );
+    conn.send(JSON.stringify({ type: "delta", text: summary }));
+    conn.send(JSON.stringify({ type: "done" }));
+    await this.#saveAssistant(conn, summary);
+    return;
+  }
+
+  emitTool(conn, { type: "tool", tool: "screenshot", status: "done", message: "Screenshot ready", result: res });
+
+  // persist tool row
+  const toolRow: Msg = {
+    role: "tool",
+    content: JSON.stringify({ type: "tool_result", tool: "screenshot", result: res }),
+    ts: Date.now(),
+  };
+  await this.sql`INSERT INTO messages (role, content, ts) VALUES ('tool', ${toolRow.content}, ${toolRow.ts})`;
+  this.setState({ ...this.state, messages: [...this.state.messages, toolRow], expiresAt: Date.now() + DAY });
+
+  // agentic summary (keeps everything else the same)
+  const summary = await summarizeToolOutcome(
+    this.env,
+    (this.state?.model as string | undefined),
+    userText,
+    "screenshot",
+    res
+  );
+  conn.send(JSON.stringify({ type: "delta", text: summary }));
+  conn.send(JSON.stringify({ type: "done" }));
+  await this.#saveAssistant(conn, summary);
+  return;
+      }
+
+      // ---- PDF (rule-of-thumb trigger) ---------------------------------------
+      const pdfMatch = /\b(pdf|export to pdf|save as pdf|render .* pdf)\b/i.test(userText);
+      if (pdfMatch) {
+        const m = userText.match(/\bhttps?:\/\/\S+|(?:\b[\w-]+\.)+\w{2,}(?:\/\S*)?/i);
+        const target = m?.[0] ?? "";
+        const args: PdfArgs = { url: target || "https://example.com", pdf: { format: "A4", scale: 1 } };
+
+        const pre = `Got it — I’ll render a PDF of ${target || "that page"}…`;
+        conn.send(JSON.stringify({ type: "delta", text: pre }));
+        conn.send(JSON.stringify({ type: "done" }));
+        await this.#saveAssistant(conn, pre);
+
+        emitTool(conn, { type: "tool", tool: "convertToPdf", status: "started", message: "Planning PDF…" });
+        const sid = this.name;
+        const res: import("./tools/convertToPdf").PdfResult = await convertToPdf(this.env, sid, args, (msg) =>
+          emitTool(conn, { type: "tool", tool: "convertToPdf", status: "step", message: msg })
+        );
+
+        if (!res.ok) {
+          emitTool(conn, { type: "tool", tool: "convertToPdf", status: "error", message: res.error, result: res });
+        
+          const summary = await summarizeToolOutcome(
+            this.env,
+            (this.state?.model as string | undefined),
+            userText,
+            "convertToPdf",
+            res
+          );
+          conn.send(JSON.stringify({ type: "delta", text: summary }));
+          conn.send(JSON.stringify({ type: "done" }));
+          await this.#saveAssistant(conn, summary);
+          return;
+        }
+
+        emitTool(conn, { type: "tool", tool: "convertToPdf", status: "done", message: "PDF ready", result: res });
+
+        // persist tool row
+        const toolRow: Msg = {
+          role: "tool",
+          content: JSON.stringify({ type: "tool_result", tool: "convertToPdf", result: res }),
+          ts: Date.now(),
+        };
+        await this.sql`INSERT INTO messages (role, content, ts) VALUES ('tool', ${toolRow.content}, ${toolRow.ts})`;
+        this.setState({ ...this.state, messages: [...this.state.messages, toolRow], expiresAt: Date.now() + DAY });
+
+        const summary = await summarizeToolOutcome(
+          this.env,
+          (this.state?.model as string | undefined),
+          userText,
+          "convertToPdf",
+          res
+        );
+        conn.send(JSON.stringify({ type: "delta", text: summary }));
+        conn.send(JSON.stringify({ type: "done" }));
+        await this.#saveAssistant(conn, summary);
+        return;
+      }
+
       // --- 2) FALLBACK: plain streaming chat --------------------------------
       await this.#streamAssistant(conn, history);
     }
@@ -176,7 +407,10 @@ export default class AIAgent extends Agent<Env, State> {
     let full = "";
     try {
       const out = await this.env.AI.run(this.state.model || DEFAULT_MODEL, {
-        messages: history,
+        messages: [
+          { role: "system", content: SYSTEM_BEHAVIOR },
+          ...history,
+        ],
         stream: true,
       });
 
@@ -328,9 +562,9 @@ export default class AIAgent extends Agent<Env, State> {
 
   async #tryPlanTool(history: ChatMessage[], userText: string): Promise<{ tool: "getWeather"; args: WeatherArgs } | null> {
     const system =
-      "You can call tools. If the user asks about weather/forecast/temperature/precipitation " +
-      "for a place or coordinates, call the getWeather tool with the right arguments. " +
-      "If a tool is not appropriate, do not call any tool.";
+      SYSTEM_BEHAVIOR +
+      "\n\nPlanner instructions: Return a tool call ONLY when the user explicitly requests a weather forecast with a concrete location/timeframe. " +
+      "Otherwise, do not return any tool call.";
 
     const messages: ChatMessage[] = [
       { role: "system", content: system },

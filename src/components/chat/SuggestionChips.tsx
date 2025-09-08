@@ -6,7 +6,7 @@ export function SuggestionChips({ onPick }: { onPick: (text: string) => void }) 
         "What tools can you use?",
         "Take a screenshot of example.com",
         "What is the weather in Toronto?",
-        "Schedule a reminder for tomorrow 9am"
+        "Convert developers.cloudflare.com to PDF"
     ];
     return (
         <div className="flex flex-wrap gap-2">
